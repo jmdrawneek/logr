@@ -1,0 +1,131 @@
+# Merges upstream main into this fork once a day. A clean merge that passes `npm run check` is
+# pushed straight to main, which builds new images and deploys them. Anything else (a conflict, a
+# failing check, or upstream adding or changing a workflow other than its own build.yml) goes to a
+# pull request from the `upstream-sync` branch for a person to look at.
+#
+# It pushes with UPSTREAM_SYNC_TOKEN rather than GITHUB_TOKEN for two reasons: a GITHUB_TOKEN push
+# does not start other workflows, so no images would be built, and GITHUB_TOKEN may not push commits
+# that touch .github/workflows. See fork/README.md for the token's scopes.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/zerox9dev/logr.git
+  UPSTREAM_BRANCH: main
+  SYNC_BRANCH: upstream-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+    steps:
+      - name: Check the sync token is set
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Add the UPSTREAM_SYNC_TOKEN repository secret. fork/README.md lists the scopes it needs."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+      - name: Fetch upstream
+        id: fetch
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          behind=$(git rev-list --count "HEAD..upstream/$UPSTREAM_BRANCH")
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          echo "main is $behind commit(s) behind upstream"
+
+          # A new upstream workflow would start running in this fork with access to its secrets,
+          # so any change there needs a person to look at it first.
+          workflows=$(git diff --name-only "HEAD...upstream/$UPSTREAM_BRANCH" -- .github/workflows \
+            | grep -vx '.github/workflows/build.yml' || true)
+          if [ -n "$workflows" ]; then
+            echo "Upstream changed workflows: $workflows"
+            echo "workflows_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge
+        id: merge
+        if: steps.fetch.outputs.behind != '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge --no-edit "upstream/$UPSTREAM_BRANCH"; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.merge.outputs.clean == 'true'
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the merged code
+        id: check
+        if: steps.merge.outputs.clean == 'true'
+        continue-on-error: true
+        run: |
+          npm install --no-audit --no-fund
+          npm run check
+
+      - name: Push to main
+        if: >-
+          steps.merge.outputs.clean == 'true' &&
+          steps.check.outcome == 'success' &&
+          steps.fetch.outputs.workflows_changed != 'true'
+        run: git push origin HEAD:main
+
+      - name: Open a pull request instead
+        if: >-
+          steps.fetch.outputs.behind != '0' && !(
+            steps.merge.outputs.clean == 'true' &&
+            steps.check.outcome == 'success' &&
+            steps.fetch.outputs.workflows_changed != 'true'
+          )
+        env:
+          CLEAN: ${{ steps.merge.outputs.clean }}
+          CHECK: ${{ steps.check.outcome }}
+          WORKFLOWS_CHANGED: ${{ steps.fetch.outputs.workflows_changed }}
+        run: |
+          if [ "$CLEAN" != "true" ]; then
+            reason="The merge conflicts with changes in this fork."
+          elif [ "$WORKFLOWS_CHANGED" = "true" ]; then
+            reason="Upstream added or changed a workflow. Check it is safe to run in this fork before merging."
+          else
+            reason="\`npm run check\` failed on the merged code: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+
+          git push --force origin "upstream/$UPSTREAM_BRANCH:refs/heads/$SYNC_BRANCH"
+
+          existing=$(gh pr list --head "$SYNC_BRANCH" --base main --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh pr comment "$existing" --body "Upstream moved again. $reason"
+          else
+            gh pr create --head "$SYNC_BRANCH" --base main \
+              --title "Merge upstream changes" \
+              --body "The daily sync could not merge upstream automatically. $reason
+
+          Merging this PR deploys it."
+          fi
