@@ -31,7 +31,7 @@
     "jspdf": "^2.5.2",
     "lucide-react": "^0.513.0",
     "mcp-handler": "^1.1.0",
-    "next": "16.2.9",
+    "next": "16.5.3",
     "pocketbase": "^0.28.1",
     "radix-ui": "^1.6.0",
     "react": "19.2.4",
